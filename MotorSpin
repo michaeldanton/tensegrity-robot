@@ -1,0 +1,55 @@
+const int INA[3] = {16, 19, 25};
+const int INB[3] = {17, 21, 26};
+const int PWM[3] = {18, 22, 27};
+
+bool running = false;
+unsigned long startedAt;
+
+void stopMotor() {
+  analogWrite(PWM[0], 0);
+  digitalWrite(INA[0], LOW);
+  digitalWrite(INB[0], LOW);
+  running = false;
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  for (int i = 0; i < 3; i++) {
+    pinMode(INA[i], OUTPUT);
+    pinMode(INB[i], OUTPUT);
+    pinMode(PWM[i], OUTPUT);
+
+    digitalWrite(INA[i], LOW);
+    digitalWrite(INB[i], LOW);
+    analogWrite(PWM[i], 0);
+  }
+
+  Serial.println("Send G to test Motor 1. Send S to stop.");
+}
+
+void loop() {
+  if (Serial.available() > 0) {
+    char command = Serial.read();
+
+    if ((command == 'G' || command == 'g') && !running) {
+      digitalWrite(INA[0], HIGH); // clockwise, high is on, DO NOT TURN BOTH ON HIGH AT THE SAME TIME
+      digitalWrite(INB[0], LOW);  // counterclockwise, low is off
+      analogWrite(PWM[0], 128);  // this is the speed, max is 255
+
+      startedAt = millis();
+      running = true;
+      Serial.println("Motor running.");
+    }
+
+    if (command == 'S' || command == 's') {
+      stopMotor();
+      Serial.println("Stopped.");
+    }
+  }
+
+  if (running && millis() - startedAt >= 2000) { //Sets duration in milliseconds, 2000 = 2 seconds
+    stopMotor();
+    Serial.println("Test finished.");
+  }
+}
