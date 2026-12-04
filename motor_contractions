@@ -1,241 +1,120 @@
-#include <ESP32Encoder.h>
-#include <math.h>
+// Three-motor timed movement controller
+// No encoder library required.
 
-// ---------- Wiring ----------
+// ---------- Motor-driver connections ----------
+
 const int MOTOR_COUNT = 3;
 
 const int INA[MOTOR_COUNT] = {16, 19, 25};
 const int INB[MOTOR_COUNT] = {17, 21, 26};
 const int PWM[MOTOR_COUNT] = {18, 22, 27};
 
-// CHANGE these if your encoders use different GPIOs.
-const int ENCODER_A[MOTOR_COUNT] = {32, 34, 36};
-const int ENCODER_B[MOTOR_COUNT] = {33, 35, 39};
-
-ESP32Encoder encoder[MOTOR_COUNT];
-
-// ---------- Calibration ----------
-
-// Full-quadrature counts per gearbox OUTPUT shaft revolution.
-// Verify this against your actual motors.
-const float COUNTS_PER_TURN = 2248.86f;
-
-// PLACEHOLDERS: 0.10 output-shaft revolution per contraction.
-// These are NOT calibrated slider travel distances.
-const float CONTRACT_TURNS[MOTOR_COUNT] = {
-  0.10f, 0.10f, 0.10f
-};
-
-// Set true ONLY after checking wiring, signal voltage,
-// encoder direction, motor direction, and safe travel.
-const bool CONFIGURATION_CHECKED = false;
-
-// +1 means INA HIGH / INB LOW contracts that motor.
-// Change an individual entry to -1 if its direction is reversed.
-const int MOTOR_SIGN[MOTOR_COUNT] = {1, 1, 1};
-
-// Encoder position must INCREASE during contraction.
-// Change an entry to -1 if its encoder counts backward.
-const int ENCODER_SIGN[MOTOR_COUNT] = {1, 1, 1};
-
 // ---------- Movement settings ----------
 
-// PWM range is 0–255. These values require bench calibration.
-const int MAX_PWM = 100;
-const int MIN_PWM = 55;
+const unsigned long MOVE_TIME_MS = 2000;  // 2 seconds
+const unsigned long PAUSE_TIME_MS = 300;
 
-const float KP = 0.30f;
-const int POSITION_TOLERANCE = 12;
+// PWM range: 0–255.
+// Start with the speed used in your successful motor test.
+const int MOTOR_SPEED = 100;
 
-const unsigned long MOVE_TIMEOUT_MS = 8000;
-const unsigned long NO_MOTION_TIMEOUT_MS = 500;
-const unsigned long STEP_PAUSE_MS = 300;
+// +1: INA HIGH / INB LOW contracts the slider.
+// Change an individual value to -1 if that motor runs backward.
+const int CONTRACT_DIRECTION[MOTOR_COUNT] = {1, 1, 1};
 
-// ---------- Sequence ----------
+// ---------- Movement sequence ----------
 
-// Motor numbers inside the code are 0, 1, 2.
-// They correspond to physical motors M1, M2, M3.
+// Code motor numbers 0, 1, 2 correspond to M1, M2, M3.
 struct Movement {
   int motor;
   bool contract;
 };
 
-// Startup first contracts M1.
-//
-// Then repeat:
-// M2 contracts, M1 extends,
-// M3 contracts, M2 extends,
-// M1 contracts, M3 extends.
+// Startup contracts M1 once.
+// Then repeat this sequence:
 const Movement pattern[] = {
-  {1, true},
-  {0, false},
-  {2, true},
-  {1, false},
-  {0, true},
-  {2, false}
+  {1, true},   // M2 contracts
+  {0, false},  // M1 extends
+  {2, true},   // M3 contracts
+  {1, false},  // M2 extends
+  {0, true},   // M1 contracts
+  {2, false}   // M3 extends
 };
 
-const int PATTERN_LENGTH = sizeof(pattern) / sizeof(pattern[0]);
+const int PATTERN_LENGTH =
+  sizeof(pattern) / sizeof(pattern[0]);
 
 // ---------- Program state ----------
 
-bool referenced = false;
-bool sequenceRunning = false;
-bool motorMoving = false;
-bool startupMovement = false;
+enum State {
+  STOPPED,
+  MOVING,
+  PAUSING
+};
+
+State state = STOPPED;
 
 int patternIndex = 0;
-int activeMotor = -1;
-
-int64_t targetPosition = 0;
-int64_t lastMotionPosition = 0;
-int64_t startingPosition = 0;
-
-unsigned long moveStartedAt = 0;
-unsigned long lastMotionAt = 0;
-unsigned long nextStepAt = 0;
+bool startupMovement = false;
+unsigned long stateStartedAt = 0;
 
 // ---------- Motor functions ----------
 
-int64_t readPosition(int motor) {
-  return encoder[motor].getCount() * ENCODER_SIGN[motor];
-}
-
-void stopMotor(int motor) {
-  analogWrite(PWM[motor], 0);
-  digitalWrite(INA[motor], LOW);
-  digitalWrite(INB[motor], LOW);
-}
-
 void stopAllMotors() {
   for (int i = 0; i < MOTOR_COUNT; i++) {
-    stopMotor(i);
+    analogWrite(PWM[i], 0);
+    digitalWrite(INA[i], LOW);
+    digitalWrite(INB[i], LOW);
   }
 }
 
-// Positive effort = contract.
-// Negative effort = extend.
-void driveMotor(int motor, int effort) {
-  effort = constrain(effort, -MAX_PWM, MAX_PWM);
+void startMovement(int motor, bool contract) {
+  stopAllMotors();
 
-  if (effort == 0) {
-    stopMotor(motor);
-    return;
+  int direction = CONTRACT_DIRECTION[motor];
+
+  if (!contract) {
+    direction = -direction;
   }
 
-  int electricalDirection = effort * MOTOR_SIGN[motor];
+  digitalWrite(INA[motor], direction > 0 ? HIGH : LOW);
+  digitalWrite(INB[motor], direction > 0 ? LOW : HIGH);
+  analogWrite(PWM[motor], MOTOR_SPEED);
 
-  digitalWrite(INA[motor], electricalDirection > 0 ? HIGH : LOW);
-  digitalWrite(INB[motor], electricalDirection > 0 ? LOW : HIGH);
-
-  analogWrite(PWM[motor], abs(effort));
-}
-
-void haltSequence(const char *reason) {
-  stopAllMotors();
-
-  sequenceRunning = false;
-  motorMoving = false;
-  activeMotor = -1;
-
-  // Require a fresh physical starting reference after a stop.
-  referenced = false;
-
-  Serial.println(reason);
-  Serial.println("Return all sliders to the starting position, then send Z.");
-}
-
-void beginMovement(int motor, bool contract) {
-  stopAllMotors();
-
-  activeMotor = motor;
-
-  targetPosition = contract
-    ? (int64_t)lroundf(CONTRACT_TURNS[motor] * COUNTS_PER_TURN)
-    : 0;
-
-  startingPosition = readPosition(motor);
-  lastMotionPosition = startingPosition;
-
-  moveStartedAt = millis();
-  lastMotionAt = moveStartedAt;
-  motorMoving = true;
+  stateStartedAt = millis();
+  state = MOVING;
 
   Serial.print("M");
   Serial.print(motor + 1);
-  Serial.print(contract ? " contracting. Target: " : " extending. Target: ");
-  Serial.println((long)targetPosition);
+  Serial.println(contract
+    ? " contracting for 2 seconds."
+    : " extending for 2 seconds.");
 }
 
 void contractMotor(int motor) {
-  beginMovement(motor, true);
+  startMovement(motor, true);
 }
 
 void extendMotor(int motor) {
-  beginMovement(motor, false);
+  startMovement(motor, false);
 }
 
-// Called repeatedly so Serial commands remain responsive.
-void updateMovement() {
-  if (!motorMoving) {
-    return;
-  }
+void startSequence() {
+  patternIndex = 0;
+  startupMovement = true;
 
-  unsigned long now = millis();
-  int64_t position = readPosition(activeMotor);
-  int64_t error = targetPosition - position;
-
-  if (llabs(error) <= POSITION_TOLERANCE) {
-    stopMotor(activeMotor);
-    motorMoving = false;
-    nextStepAt = now + STEP_PAUSE_MS;
-
-    Serial.println("Target reached.");
-    return;
-  }
-
-  if (now - moveStartedAt >= MOVE_TIMEOUT_MS) {
-    haltSequence("FAULT: movement timed out.");
-    return;
-  }
-
-  // Detect meaningful encoder movement.
-  if (llabs(position - lastMotionPosition) >= 4) {
-    lastMotionPosition = position;
-    lastMotionAt = now;
-  }
-
-  if (now - lastMotionAt >= NO_MOTION_TIMEOUT_MS) {
-    haltSequence("FAULT: no encoder movement detected.");
-    return;
-  }
-
-  // Stop if movement goes away from its starting target.
-  int64_t initialError = targetPosition - startingPosition;
-
-  if ((initialError > 0 && position < startingPosition - 24) ||
-      (initialError < 0 && position > startingPosition + 24)) {
-    haltSequence("FAULT: wrong direction. Check motor/encoder signs.");
-    return;
-  }
-
-  // Basic proportional position control.
-  int speed = (int)(KP * (float)llabs(error));
-  speed = constrain(speed, MIN_PWM, MAX_PWM);
-
-  driveMotor(activeMotor, error > 0 ? speed : -speed);
+  Serial.println("Sequence started.");
+  contractMotor(0);  // First movement: M1 contracts
 }
 
-void printPositions() {
-  for (int i = 0; i < MOTOR_COUNT; i++) {
-    Serial.print("M");
-    Serial.print(i + 1);
-    Serial.print(": ");
-    Serial.print((long)readPosition(i));
-    Serial.print(" counts   ");
-  }
+void stopSequence() {
+  stopAllMotors();
+  state = STOPPED;
 
-  Serial.println();
+  Serial.println("All motors stopped.");
+  Serial.println(
+    "Restore the starting slider positions before restarting."
+  );
 }
 
 // ---------- Setup ----------
@@ -247,70 +126,63 @@ void setup() {
     pinMode(INA[i], OUTPUT);
     pinMode(INB[i], OUTPUT);
     pinMode(PWM[i], OUTPUT);
-
-    stopMotor(i);
-
-    encoder[i].attachFullQuad(ENCODER_A[i], ENCODER_B[i]);
-    encoder[i].clearCount();
   }
 
-  Serial.println("Tensegrity movement controller");
-  Serial.println("P: print encoder positions");
-  Serial.println("Z: mark all sliders' current positions as extended");
-  Serial.println("G: start movement sequence");
-  Serial.println("S: stop all motors");
+  stopAllMotors();
+
+  Serial.println("Timed tensegrity controller ready.");
+  Serial.println("Place all sliders at their extended starting positions.");
+  Serial.println("G = start sequence");
+  Serial.println("S = stop all motors");
 }
 
 // ---------- Main loop ----------
 
 void loop() {
+  // Read commands without blocking motor timing.
   while (Serial.available() > 0) {
     char command = Serial.read();
 
     if (command == 'S' || command == 's') {
-      haltSequence("Stopped by user.");
-    }
+      stopSequence();
 
-    if (command == 'P' || command == 'p') {
-      printPositions();
-    }
-
-    if ((command == 'Z' || command == 'z') && !sequenceRunning) {
-      // This does NOT move the sliders or find their endpoints.
-      // Physically place all three at the intended extended
-      // starting positions BEFORE sending Z.
-      for (int i = 0; i < MOTOR_COUNT; i++) {
-        encoder[i].clearCount();
+      // Discard queued commands so a queued G cannot
+      // immediately restart the robot after this stop.
+      while (Serial.available() > 0) {
+        Serial.read();
       }
-
-      referenced = true;
-      Serial.println("Starting positions recorded as zero.");
+      return;
     }
 
-    if ((command == 'G' || command == 'g') && !sequenceRunning) {
-      if (!CONFIGURATION_CHECKED) {
-        Serial.println("Start blocked: check calibration and configuration.");
-      } else if (!referenced) {
-        Serial.println("Place sliders at starting positions, then send Z.");
-      } else {
-        sequenceRunning = true;
-        startupMovement = true;
-        patternIndex = 0;
-
-        contractMotor(0);  // First: contract physical M1.
-      }
+    if ((command == 'G' || command == 'g') &&
+        state == STOPPED) {
+      startSequence();
     }
   }
 
-  updateMovement();
+  unsigned long now = millis();
 
-  if (sequenceRunning && !motorMoving &&
-      (long)(millis() - nextStepAt) >= 0) {
+  // Stop the current motor after 2 seconds.
+  if (state == MOVING &&
+      now - stateStartedAt >= MOVE_TIME_MS) {
+    stopAllMotors();
+
+    state = PAUSING;
+    stateStartedAt = now;
+
+    Serial.println("Movement finished.");
+  }
+
+  // After the pause, start the next movement.
+  if (state == PAUSING &&
+      now - stateStartedAt >= PAUSE_TIME_MS) {
 
     if (startupMovement) {
       startupMovement = false;
+      patternIndex = 0;
     } else {
-      patternIndex = (patternIndex + 1) % PATTERN_LENGTH;
+      patternIndex =
+        (patternIndex + 1) % PATTERN_LENGTH;
     }
 
     Movement next = pattern[patternIndex];
